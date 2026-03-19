@@ -1,0 +1,182 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# create-user — Register a new user across the entire Slurm cluster
+# Bridge script: calls base-env's createadmin/createstudent locally,
+# then runs slurm-cluster's Ansible playbook for cluster-wide sync.
+#
+# Usage: sudo create-user <username> <admin|student>
+
+# Resolve the real user's home (sudo sets HOME=/root)
+REAL_HOME=$(eval echo "~${SUDO_USER:-$USER}")
+ANSIBLE_DIR="$REAL_HOME/slurm-cluster"
+VAULT_FILE="$ANSIBLE_DIR/inventories/group_vars/login_vault.yml"
+SCRIPT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
+
+RED='\033[0;31m'
+GREEN='\033[0;32m'
+YELLOW='\033[1;33m'
+CYAN='\033[0;36m'
+NC='\033[0m'
+
+die() { echo -e "${RED}Error:${NC} $*" >&2; exit 1; }
+info() { echo -e "${CYAN}>>>${NC} $*"; }
+ok() { echo -e "${GREEN}>>>${NC} $*"; }
+warn() { echo -e "${YELLOW}>>>${NC} $*"; }
+
+usage() {
+    echo "Usage: sudo create-user <username> <admin|student>"
+    echo ""
+    echo "Roles:"
+    echo "  admin    → it account, great-mage QOS, Slurm Administrator"
+    echo "  student  → research account, second-class-mage QOS"
+    echo ""
+    echo "This script:"
+    echo "  1. Creates the local Linux user (if missing)"
+    echo "  2. Auto-assigns the next available UID"
+    echo "  3. Registers the user in Slurm accounting"
+    echo "  4. Syncs the user to all compute nodes via Ansible"
+    exit 1
+}
+
+# --- Validation ---
+
+[[ $# -eq 2 ]] || usage
+
+USERNAME="$1"
+ROLE="$2"
+
+[[ "$ROLE" == "admin" || "$ROLE" == "student" ]] || die "Role must be 'admin' or 'student', got '$ROLE'"
+[[ $EUID -eq 0 ]] || die "Must run as root: sudo create-user $USERNAME $ROLE"
+
+# Must be on the login/controller node
+command -v sacctmgr &>/dev/null || die "sacctmgr not found — this script must run on the Slurm controller node"
+[[ -d "$ANSIBLE_DIR" ]] || die "Ansible project not found at $ANSIBLE_DIR"
+[[ -f "$VAULT_FILE" ]] || die "Vault file not found at $VAULT_FILE"
+
+# Check user doesn't already exist in Slurm
+if sacctmgr -nP show user "$USERNAME" 2>/dev/null | grep -q "^${USERNAME}|"; then
+    die "User '$USERNAME' already exists in Slurm accounting"
+fi
+
+# --- Map role to Slurm parameters ---
+
+case "$ROLE" in
+    admin)
+        SLURM_ACCOUNT="it"
+        SLURM_QOS="great-mage"
+        ADMIN_LEVEL="Administrator"
+        USER_GROUP="elsa-admin"
+        LOCAL_SCRIPT="$SCRIPT_DIR/user_management/createadmin"
+        ;;
+    student)
+        SLURM_ACCOUNT="research"
+        SLURM_QOS="second-class-mage"
+        ADMIN_LEVEL=""
+        USER_GROUP="student"
+        LOCAL_SCRIPT="$SCRIPT_DIR/user_management/createstudent"
+        ;;
+esac
+
+# --- Auto-assign next UID ---
+
+# Find the highest UID in cluster_users, then +1
+NEXT_UID=$(grep -oP 'uid:\s*\K[0-9]+' "$VAULT_FILE" | sort -n | tail -1)
+NEXT_UID=$((NEXT_UID + 1))
+
+info "Planned configuration:"
+echo "  Username:     $USERNAME"
+echo "  Role:         $ROLE"
+echo "  UID:          $NEXT_UID"
+echo "  Group:        $USER_GROUP"
+echo "  Slurm acct:   $SLURM_ACCOUNT"
+echo "  QOS:          $SLURM_QOS"
+[[ -n "$ADMIN_LEVEL" ]] && echo "  AdminLevel:   $ADMIN_LEVEL"
+echo ""
+
+# --- Step 1: Create local Linux user if missing ---
+
+if id "$USERNAME" &>/dev/null; then
+    warn "Local user '$USERNAME' already exists — skipping local creation"
+else
+    info "Creating local user with ${ROLE} privileges..."
+    if [[ ! -x "$LOCAL_SCRIPT" ]]; then
+        die "Local user script not found: $LOCAL_SCRIPT"
+    fi
+    # createadmin/createstudent use sudo internally; we're already root
+    bash "$LOCAL_SCRIPT" "$USERNAME"
+    ok "Local user '$USERNAME' created"
+fi
+
+# --- Step 2: Append to login_vault.yml ---
+
+info "Updating inventory (login_vault.yml)..."
+
+# Add to cluster_users
+CLUSTER_USERS_ENTRY="  - { name: $USERNAME, uid: $NEXT_UID, group: $USER_GROUP }"
+
+# Add to slurm_user_accounts
+if [[ -n "$ADMIN_LEVEL" ]]; then
+    SLURM_ENTRY="  - { name: $USERNAME, account: $SLURM_ACCOUNT, qos: $SLURM_QOS, default_qos: $SLURM_QOS, admin_level: $ADMIN_LEVEL }"
+else
+    SLURM_ENTRY="  - { name: $USERNAME, account: $SLURM_ACCOUNT, qos: $SLURM_QOS, default_qos: $SLURM_QOS }"
+fi
+
+# Append cluster_users entry (before slurm_user_accounts section or at end of cluster_users block)
+# Find the last line of cluster_users block and append after it
+LAST_CLUSTER_LINE=$(grep -n '^\s*- {.*uid:' "$VAULT_FILE" | tail -1 | cut -d: -f1)
+if [[ -n "$LAST_CLUSTER_LINE" ]]; then
+    sed -i "${LAST_CLUSTER_LINE}a\\${CLUSTER_USERS_ENTRY}" "$VAULT_FILE"
+else
+    die "Could not find cluster_users entries in vault file"
+fi
+
+# Append slurm_user_accounts entry
+# Find the last slurm_user_accounts entry
+LAST_SLURM_LINE=$(grep -n '^\s*- {.*account:' "$VAULT_FILE" | tail -1 | cut -d: -f1)
+if [[ -n "$LAST_SLURM_LINE" ]]; then
+    sed -i "${LAST_SLURM_LINE}a\\${SLURM_ENTRY}" "$VAULT_FILE"
+else
+    die "Could not find slurm_user_accounts entries in vault file"
+fi
+
+ok "Inventory updated"
+
+# --- Step 3: Run Ansible playbook for cluster-wide sync ---
+
+info "Syncing user to all cluster nodes (Ansible)..."
+
+ANSIBLE_EXTRA_VARS="username=$USERNAME uid=$NEXT_UID slurm_account=$SLURM_ACCOUNT slurm_qos=$SLURM_QOS user_group=$USER_GROUP"
+[[ -n "$ADMIN_LEVEL" ]] && ANSIBLE_EXTRA_VARS="$ANSIBLE_EXTRA_VARS admin_level=$ADMIN_LEVEL"
+
+cd "$ANSIBLE_DIR"
+# Run Ansible as the real user (not root), since SSH keys and Ansible config
+# belong to the invoking user's home directory
+REAL_USER="${SUDO_USER:-$USER}"
+if sudo -u "$REAL_USER" ansible-playbook playbooks/user-add.yml -e "$ANSIBLE_EXTRA_VARS" 2>&1 | while IFS= read -r line; do
+    # Show progress dots but hide Ansible output
+    echo -n "."
+done; then
+    echo ""
+    ok "Cluster sync complete"
+else
+    echo ""
+    die "Ansible playbook failed — check output above"
+fi
+
+# --- Summary ---
+
+echo ""
+echo "============================================"
+ok "User '$USERNAME' registered successfully!"
+echo "============================================"
+echo "  Username:     $USERNAME"
+echo "  UID:          $NEXT_UID"
+echo "  Group:        $USER_GROUP"
+echo "  Slurm acct:   $SLURM_ACCOUNT"
+echo "  QOS:          $SLURM_QOS ($(case $SLURM_QOS in great-mage) echo 'highest priority, no GPU limit';; second-class-mage) echo 'max 4 GPUs, 5 jobs';; *) echo "$SLURM_QOS";; esac))"
+[[ -n "$ADMIN_LEVEL" ]] && echo "  AdminLevel:   $ADMIN_LEVEL"
+echo ""
+echo "  User exists on: all cluster nodes"
+echo "  Verify with:    sacctmgr show user $USERNAME"
+echo "============================================"

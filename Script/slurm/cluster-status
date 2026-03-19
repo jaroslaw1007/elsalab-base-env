@@ -1,0 +1,199 @@
+#!/bin/bash
+# cluster-status - One-command overview of the Slurm cluster
+# Shows node status, GPU summary, queue summary, and partition info.
+# Usage: cluster-status [-h]
+
+set -uo pipefail
+
+# --- Color support ---
+if [[ -t 1 ]]; then
+    GREEN=$'\033[0;32m'
+    YELLOW=$'\033[0;33m'
+    RED=$'\033[0;31m'
+    CYAN=$'\033[0;36m'
+    BOLD=$'\033[1m'
+    DIM=$'\033[2m'
+    RESET=$'\033[0m'
+else
+    GREEN="" YELLOW="" RED="" CYAN="" BOLD="" DIM="" RESET=""
+fi
+
+usage() {
+    cat <<EOF
+Usage: cluster-status [-h]
+
+Display a comprehensive overview of the Slurm cluster including node status,
+GPU availability, job queue summary, and partition information.
+
+Options:
+  -h    Show this help message
+EOF
+    exit 0
+}
+
+while getopts ":h" opt; do
+    case $opt in
+        h) usage ;;
+        \?) echo "Unknown option: -$OPTARG (try cluster-status -h)" >&2; exit 1 ;;
+    esac
+done
+
+# Check Slurm availability
+if ! command -v sinfo &>/dev/null; then
+    echo "Error: Slurm commands not found. Is Slurm installed?" >&2
+    exit 1
+fi
+
+if ! sinfo &>/dev/null; then
+    echo "Error: Cannot contact Slurm controller. Is slurmctld running?" >&2
+    exit 1
+fi
+
+CLUSTER_NAME=$(scontrol show config 2>/dev/null | awk -F'= ' '/ClusterName/{print $2; exit}')
+CLUSTER_NAME="${CLUSTER_NAME:-unknown}"
+
+printf "\n"
+printf "%s" "$BOLD"
+printf "%.0s=" {1..60}
+printf "\n  Cluster: %s\n" "$CLUSTER_NAME"
+printf "%.0s=" {1..60}
+printf "%s\n\n" "$RESET"
+
+# ============================================================
+# Node Status
+# ============================================================
+printf "%s--- Node Status ---%s\n\n" "$BOLD" "$RESET"
+printf "%-15s %-10s %12s %16s %12s %8s\n" \
+    "NodeName" "State" "CPUs(A/T)" "Mem MB(A/T)" "GPUs(A/T)" "Load"
+printf "%s\n" "$(printf '%.0s-' {1..78})"
+
+TOTAL_GPUS=0
+ALLOC_GPUS=0
+NODES_UP=0
+NODES_DOWN=0
+
+while IFS='|' read -r nodename state cpus_alloc cpus_total mem_alloc mem_total gres gres_used cpu_load; do
+    [[ -z "$nodename" ]] && continue
+
+    # Clean whitespace
+    nodename=$(echo "$nodename" | xargs)
+    state=$(echo "$state" | xargs)
+    cpus_alloc=$(echo "$cpus_alloc" | xargs)
+    cpus_total=$(echo "$cpus_total" | xargs)
+    mem_alloc=$(echo "$mem_alloc" | xargs)
+    mem_total=$(echo "$mem_total" | xargs)
+    gres=$(echo "$gres" | xargs)
+    gres_used=$(echo "$gres_used" | xargs)
+    cpu_load=$(echo "$cpu_load" | xargs)
+
+    # Parse GPU counts
+    node_total_gpus=0
+    node_alloc_gpus=0
+    if [[ "$gres" =~ gpu:([^:,]+:)?([0-9]+) ]]; then
+        node_total_gpus="${BASH_REMATCH[2]}"
+    elif [[ "$gres" =~ gpu:([0-9]+) ]]; then
+        node_total_gpus="${BASH_REMATCH[1]}"
+    fi
+    if [[ "$gres_used" =~ gpu:[^:]*:([0-9]+) ]]; then
+        node_alloc_gpus="${BASH_REMATCH[1]}"
+    elif [[ "$gres_used" =~ gpu:([0-9]+) ]]; then
+        node_alloc_gpus="${BASH_REMATCH[1]}"
+    fi
+
+    TOTAL_GPUS=$((TOTAL_GPUS + node_total_gpus))
+    ALLOC_GPUS=$((ALLOC_GPUS + node_alloc_gpus))
+
+    # Color the state
+    state_base="${state%%\**}"
+    case "$state_base" in
+        idle)       state_color="$GREEN" ;;
+        mixed)      state_color="$YELLOW" ;;
+        allocated)  state_color="$CYAN" ;;
+        drain*|down*|error*) state_color="$RED" ;;
+        *)          state_color="" ;;
+    esac
+
+    # Track up/down
+    case "$state_base" in
+        down*|drain*|error*) NODES_DOWN=$((NODES_DOWN + 1)) ;;
+        *) NODES_UP=$((NODES_UP + 1)) ;;
+    esac
+
+    # Format load
+    [[ "$cpu_load" == "N/A" || -z "$cpu_load" ]] && cpu_load="-"
+
+    printf "%-15s %s%-10s%s %5s/%-5s %8s/%-7s %5s/%-5s %8s\n" \
+        "$nodename" \
+        "$state_color" "$state" "$RESET" \
+        "$cpus_alloc" "$cpus_total" \
+        "$mem_alloc" "$mem_total" \
+        "$node_alloc_gpus" "$node_total_gpus" \
+        "$cpu_load"
+
+done < <(sinfo --Node --noheader \
+    --Format="NodeHost:|,StateLong:|,CPUsState:|,CPUs:|,AllocMem:|,Memory:|,Gres:|,GresUsed:|,CPUsLoad:|" \
+    2>/dev/null | awk -F'|' '!seen[$1]++ {
+        # CPUsState format is "Allocated/Idle/Other/Total" — extract allocated and total
+        split($3, cs, "/")
+        printf "%s|%s|%s|%s|%s|%s|%s|%s|%s\n", $1, $2, cs[1], cs[4], $5, $6, $7, $8, $9
+    }')
+
+FREE_GPUS=$((TOTAL_GPUS - ALLOC_GPUS))
+
+# ============================================================
+# Summary Line
+# ============================================================
+printf "\n%s--- Summary ---%s\n\n" "$BOLD" "$RESET"
+
+# Node summary
+printf "  Nodes:  %s%d up%s" "$GREEN" "$NODES_UP" "$RESET"
+if [[ $NODES_DOWN -gt 0 ]]; then
+    printf ", %s%d down%s" "$RED" "$NODES_DOWN" "$RESET"
+fi
+printf "\n"
+
+# GPU summary
+if [[ $FREE_GPUS -gt 0 ]]; then
+    gpu_color="$GREEN"
+elif [[ $FREE_GPUS -eq 0 ]]; then
+    gpu_color="$RED"
+fi
+printf "  GPUs:   %s%d/%d idle%s (%d allocated)\n" \
+    "$gpu_color" "$FREE_GPUS" "$TOTAL_GPUS" "$RESET" "$ALLOC_GPUS"
+
+# Queue summary
+RUNNING=$(squeue --noheader --states=RUNNING 2>/dev/null | wc -l)
+PENDING=$(squeue --noheader --states=PENDING 2>/dev/null | wc -l)
+
+running_color="$GREEN"
+pending_color="$RESET"
+[[ $PENDING -gt 0 ]] && pending_color="$YELLOW"
+
+printf "  Jobs:   %s%d running%s, %s%d pending%s\n" \
+    "$running_color" "$RUNNING" "$RESET" \
+    "$pending_color" "$PENDING" "$RESET"
+
+# ============================================================
+# Partition Info
+# ============================================================
+printf "\n%s--- Partitions ---%s\n\n" "$BOLD" "$RESET"
+printf "%-15s %-10s %-10s %-12s %-8s %s\n" \
+    "Partition" "State" "Default" "MaxTime" "Nodes" "NodeList"
+printf "%s\n" "$(printf '%.0s-' {1..70})"
+
+while IFS='|' read -r partition avail default maxtime nodes nodelist; do
+    partition=$(echo "$partition" | xargs)
+    avail=$(echo "$avail" | xargs)
+    default=$(echo "$default" | xargs)
+    maxtime=$(echo "$maxtime" | xargs)
+    nodes=$(echo "$nodes" | xargs)
+    nodelist=$(echo "$nodelist" | xargs)
+
+    [[ "$avail" == "up" ]] && avail_color="$GREEN" || avail_color="$RED"
+    [[ "$default" == "yes" ]] && default_str="yes" || default_str=""
+
+    printf "%-15s %s%-10s%s %-10s %-12s %-8s %s\n" \
+        "$partition" "$avail_color" "$avail" "$RESET" "$default_str" "$maxtime" "$nodes" "$nodelist"
+done < <(sinfo --noheader --format="%P|%a|%D|%l|%D|%N" 2>/dev/null | sort -u)
+
+printf "\n"

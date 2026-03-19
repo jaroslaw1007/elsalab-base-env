@@ -1,0 +1,316 @@
+#!/bin/bash
+# gpu-free - Show GPU availability and VRAM across all Slurm nodes
+# VRAM data is read from cache (updated every 30min by gpu-vram-collector cron).
+# Usage: gpu-free [-h] [-v] [--live] [node]
+
+set -euo pipefail
+
+# --- Color support ---
+if [[ -t 1 ]]; then
+    GREEN=$'\033[0;32m'
+    YELLOW=$'\033[0;33m'
+    RED=$'\033[0;31m'
+    CYAN=$'\033[0;36m'
+    BOLD=$'\033[1m'
+    DIM=$'\033[2m'
+    RESET=$'\033[0m'
+else
+    GREEN="" YELLOW="" RED="" CYAN="" BOLD="" DIM="" RESET=""
+fi
+
+SHOW_VRAM=false
+LIVE_QUERY=false
+FILTER_NODE=""
+CACHE_DIR="/var/cache/slurm/gpu-vram"
+
+usage() {
+    cat <<EOF
+Usage: gpu-free [-h] [-v] [--live] [node]
+
+Show GPU availability across Slurm cluster nodes.
+
+Arguments:
+  node      Show only this node (e.g., gpu-free frieren)
+
+Options:
+  -v        Show per-GPU VRAM usage (from cache, updated every 30min)
+  --live    Query VRAM directly via SSH (slower, real-time)
+  -h        Show this help message
+
+Examples:
+  gpu-free                # All nodes, allocation counts only
+  gpu-free -v             # All nodes with cached VRAM
+  gpu-free -v frieren     # frieren only with cached VRAM
+  gpu-free --live         # All nodes, real-time VRAM via SSH
+  gpu-free --live frieren # frieren only, real-time VRAM
+EOF
+    exit 0
+}
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        -h|--help) usage ;;
+        -v) SHOW_VRAM=true; shift ;;
+        --live) SHOW_VRAM=true; LIVE_QUERY=true; shift ;;
+        -*) echo "Unknown option: $1 (try gpu-free -h)" >&2; exit 1 ;;
+        *)  FILTER_NODE="$1"; shift ;;
+    esac
+done
+
+# Check Slurm availability
+if ! command -v sinfo &>/dev/null; then
+    echo "Error: Slurm commands not found. Is Slurm installed?" >&2
+    exit 1
+fi
+
+if ! sinfo &>/dev/null; then
+    echo "Error: Cannot contact Slurm controller. Is slurmctld running?" >&2
+    exit 1
+fi
+
+# Validate node filter
+if [[ -n "$FILTER_NODE" ]]; then
+    AVAILABLE_NODES=$(sinfo --Node --noheader --Format="NodeHost" 2>/dev/null | awk '{print $1}' | sort -u)
+    if ! echo "$AVAILABLE_NODES" | grep -qx "$FILTER_NODE"; then
+        echo "Error: Node '$FILTER_NODE' not found in cluster." >&2
+        echo "Available nodes: $(echo "$AVAILABLE_NODES" | tr '\n' ' ')" >&2
+        exit 1
+    fi
+fi
+
+printf "\n%s=== GPU Availability ===%s\n\n" "$BOLD" "$RESET"
+
+# --- Collect GPU users per node from squeue ---
+declare -A NODE_USERS
+while IFS='|' read -r user nodelist gres_raw; do
+    [[ -z "$nodelist" || "$nodelist" == "(null)" ]] && continue
+    user=$(echo "$user" | xargs)
+    nodelist=$(echo "$nodelist" | xargs)
+
+    gpu_count=0
+    if [[ "$gres_raw" =~ gpu[:=]([0-9]+) ]]; then
+        gpu_count="${BASH_REMATCH[1]}"
+    elif [[ "$gres_raw" =~ gpu ]]; then
+        gpu_count=1
+    fi
+    [[ $gpu_count -eq 0 ]] && continue
+
+    nodes_expanded=$(scontrol show hostnames "$nodelist" 2>/dev/null) || nodes_expanded="$nodelist"
+    for node in $nodes_expanded; do
+        existing="${NODE_USERS[$node]:-}"
+        entry="${user}(${gpu_count})"
+        if [[ -z "$existing" ]]; then
+            NODE_USERS[$node]="$entry"
+        else
+            NODE_USERS[$node]="$existing, $entry"
+        fi
+    done
+done < <(squeue --noheader --states=RUNNING --format="%u|%N|%b" 2>/dev/null)
+
+# --- Determine GPU type per node from features ---
+declare -A NODE_GPU_TYPE
+while IFS='|' read -r nodename features; do
+    nodename=$(echo "$nodename" | xargs)
+    features=$(echo "$features" | xargs)
+    if [[ "$features" == *nvidia* || "$features" == *cuda* ]]; then
+        NODE_GPU_TYPE[$nodename]="nvidia"
+    elif [[ "$features" == *amd* || "$features" == *rocm* ]]; then
+        NODE_GPU_TYPE[$nodename]="amd"
+    else
+        NODE_GPU_TYPE[$nodename]="unknown"
+    fi
+done < <(sinfo --Node --noheader --Format="NodeHost:|,Features:|" 2>/dev/null | awk -F'|' '!seen[$1]++')
+
+# --- Live VRAM: launch SSH queries in parallel ---
+TMPDIR_VRAM=""
+if [[ "$SHOW_VRAM" == true && "$LIVE_QUERY" == true ]]; then
+    TMPDIR_VRAM=$(mktemp -d)
+    trap 'rm -rf "$TMPDIR_VRAM"' EXIT
+    MY_HOSTNAME=$(hostname -s)
+
+    for node in "${!NODE_GPU_TYPE[@]}"; do
+        [[ -n "$FILTER_NODE" && "$node" != "$FILTER_NODE" ]] && continue
+        gpu_type="${NODE_GPU_TYPE[$node]}"
+
+        if [[ "$node" == "$MY_HOSTNAME" ]]; then
+            SSH_PREFIX=""
+        else
+            SSH_PREFIX="ssh -o ConnectTimeout=3 -o BatchMode=yes $node"
+        fi
+
+        if [[ "$gpu_type" == "nvidia" ]]; then
+            ( $SSH_PREFIX nvidia-smi --query-gpu=index,name,memory.total,memory.used,memory.free \
+                --format=csv,noheader,nounits 2>/dev/null > "$TMPDIR_VRAM/$node.tmp" && \
+                mv "$TMPDIR_VRAM/$node.tmp" "$TMPDIR_VRAM/$node.done" ) &
+        elif [[ "$gpu_type" == "amd" ]]; then
+            ( $SSH_PREFIX rocm-smi --showmeminfo vram --csv 2>/dev/null | tail -n +2 | \
+                awk -F',' '{
+                    idx = $1; sub(/card/, "", idx);
+                    total_mb = $2 / 1048576;
+                    used_mb = $3 / 1048576;
+                    free_mb = total_mb - used_mb;
+                    if (total_mb > 0)
+                        printf "%s, AMD GPU, %.0f, %.0f, %.0f\n", idx, total_mb, used_mb, free_mb
+                }' > "$TMPDIR_VRAM/$node.tmp" && \
+                mv "$TMPDIR_VRAM/$node.tmp" "$TMPDIR_VRAM/$node.done" ) &
+        fi
+    done
+fi
+
+# --- Helper: get VRAM data for a node (cache or live) ---
+get_vram_data() {
+    local node="$1"
+    if [[ "$LIVE_QUERY" == true && -n "$TMPDIR_VRAM" ]]; then
+        # Wait for live query (timeout 5s)
+        local deadline=$((SECONDS + 5))
+        while [[ ! -f "$TMPDIR_VRAM/$node.done" ]] && [[ $SECONDS -lt $deadline ]]; do
+            sleep 0.1
+        done
+        [[ -f "$TMPDIR_VRAM/$node.done" ]] && cat "$TMPDIR_VRAM/$node.done"
+    else
+        # Read from cache
+        [[ -f "$CACHE_DIR/$node.csv" ]] && cat "$CACHE_DIR/$node.csv"
+    fi
+}
+
+# --- Helper: print VRAM lines ---
+print_vram() {
+    local vram_data="$1"
+    [[ -z "$vram_data" ]] && { printf "  ${DIM}(no VRAM data — run: sudo gpu-vram-collector)${RESET}\n"; return; }
+
+    while IFS=',' read -r idx name total used free; do
+        idx=$(echo "$idx" | xargs)
+        name=$(echo "$name" | xargs)
+        total=$(echo "$total" | xargs)
+        used=$(echo "$used" | xargs)
+        free=$(echo "$free" | xargs)
+        [[ -z "$total" || "$total" == "0" ]] && continue
+
+        total_gb=$(awk "BEGIN {printf \"%.0f\", $total / 1024}")
+        free_gb=$(awk "BEGIN {printf \"%.0f\", $free / 1024}")
+
+        pct_free=$(awk "BEGIN {printf \"%.0f\", ($free / $total) * 100}")
+        if [[ $pct_free -ge 75 ]]; then
+            vram_color="$GREEN"
+        elif [[ $pct_free -ge 25 ]]; then
+            vram_color="$YELLOW"
+        else
+            vram_color="$RED"
+        fi
+
+        printf "  ${DIM}GPU %s${RESET}  %-42s  %sVRAM: %s / %s GB free%s\n" \
+            "$idx" "$name" \
+            "$vram_color" "$free_gb" "$total_gb" "$RESET"
+    done <<< "$vram_data"
+}
+
+# --- Print header ---
+printf "%-15s %10s %10s %10s   %s\n" \
+    "Node" "Total" "Used" "Free" "GPU Users"
+printf "%s\n" "$(printf '%.0s-' {1..75})"
+
+TOTAL_ALL=0
+USED_ALL=0
+
+# --- Print per-node info ---
+while IFS='|' read -r nodename state gres gres_used; do
+    [[ -z "$nodename" ]] && continue
+    nodename=$(echo "$nodename" | xargs)
+    [[ -n "$FILTER_NODE" && "$nodename" != "$FILTER_NODE" ]] && continue
+
+    state=$(echo "$state" | xargs)
+    gres=$(echo "$gres" | xargs)
+    gres_used=$(echo "$gres_used" | xargs)
+
+    # Parse total GPUs
+    total_gpus=0
+    if [[ "$gres" =~ gpu:([^:,]+:)?([0-9]+) ]]; then
+        total_gpus="${BASH_REMATCH[2]}"
+    elif [[ "$gres" =~ gpu:([0-9]+) ]]; then
+        total_gpus="${BASH_REMATCH[1]}"
+    fi
+
+    # Parse used GPUs
+    used_gpus=0
+    if [[ "$gres_used" =~ gpu:[^:]*:([0-9]+) ]]; then
+        used_gpus="${BASH_REMATCH[1]}"
+    elif [[ "$gres_used" =~ gpu:([0-9]+) ]]; then
+        used_gpus="${BASH_REMATCH[1]}"
+    fi
+
+    free_gpus=$((total_gpus - used_gpus))
+    TOTAL_ALL=$((TOTAL_ALL + total_gpus))
+    USED_ALL=$((USED_ALL + used_gpus))
+
+    # Color based on availability
+    if [[ $free_gpus -eq $total_gpus ]]; then
+        free_color="$GREEN"
+        indicator="${GREEN}ALL FREE${RESET}"
+    elif [[ $free_gpus -gt 0 ]]; then
+        free_color="$YELLOW"
+        indicator=""
+    else
+        free_color="$RED"
+        indicator="${RED}FULL${RESET}"
+    fi
+
+    state_base="${state%%\**}"
+    case "$state_base" in
+        down*|drain*|error*)
+            free_color="$RED"
+            indicator="${RED}${state_base^^}${RESET}"
+            ;;
+    esac
+
+    gpu_users="${NODE_USERS[$nodename]:-}"
+    [[ -n "$indicator" && -n "$gpu_users" ]] && gpu_users="$gpu_users  $indicator"
+    [[ -n "$indicator" && -z "$gpu_users" ]] && gpu_users="$indicator"
+
+    printf "%-15s %10d %10d %s%10d%s   %s\n" \
+        "$nodename" "$total_gpus" "$used_gpus" \
+        "$free_color" "$free_gpus" "$RESET" \
+        "$gpu_users"
+
+    # Print VRAM if requested
+    if [[ "$SHOW_VRAM" == true ]]; then
+        print_vram "$(get_vram_data "$nodename")"
+    fi
+
+done < <(sinfo --Node --noheader \
+    --Format="NodeHost:|,StateLong:|,Gres:|,GresUsed:|" \
+    2>/dev/null | awk -F'|' '!seen[$1]++')
+
+wait 2>/dev/null || true
+
+FREE_ALL=$((TOTAL_ALL - USED_ALL))
+
+if [[ -z "$FILTER_NODE" ]]; then
+    printf "%s\n" "$(printf '%.0s-' {1..75})"
+
+    summary_color="$RESET"
+    if [[ $FREE_ALL -gt 0 ]]; then
+        summary_color="$GREEN"
+    elif [[ $FREE_ALL -eq 0 ]]; then
+        summary_color="$RED"
+    fi
+
+    printf "%-15s %10d %10d %s%10d%s\n" \
+        "TOTAL" "$TOTAL_ALL" "$USED_ALL" \
+        "$summary_color" "$FREE_ALL" "$RESET"
+fi
+
+# Show cache freshness or tip
+if [[ "$SHOW_VRAM" == true && "$LIVE_QUERY" == false ]]; then
+    if [[ -f "$CACHE_DIR/.last_updated" ]]; then
+        last_ts=$(cat "$CACHE_DIR/.last_updated")
+        now_ts=$(date +%s)
+        age_min=$(( (now_ts - last_ts) / 60 ))
+        printf "\n${DIM}VRAM cached %d min ago (use --live for real-time)${RESET}\n" "$age_min"
+    else
+        printf "\n${DIM}No VRAM cache found. Run: sudo gpu-vram-collector${RESET}\n"
+    fi
+elif [[ "$SHOW_VRAM" == false ]]; then
+    printf "\n${DIM}Tip: use 'gpu-free -v' to see per-GPU VRAM usage${RESET}\n"
+fi
+
+printf "\n"

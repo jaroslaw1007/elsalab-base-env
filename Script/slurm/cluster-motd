@@ -1,0 +1,59 @@
+#!/bin/bash
+# cluster-motd - Dynamic MOTD for Slurm cluster login
+# Intended for /etc/update-motd.d/99-cluster-status
+# Shows cluster status summary at SSH login.
+
+# Bail silently if Slurm is not available
+command -v sinfo &>/dev/null || exit 0
+sinfo &>/dev/null 2>&1 || exit 0
+
+# --- Gather data ---
+CLUSTER_NAME=$(scontrol show config 2>/dev/null | awk -F'= ' '/ClusterName/{print $2; exit}')
+CLUSTER_NAME="${CLUSTER_NAME:-localcluster}"
+HOSTNAME_SHORT=$(hostname -s 2>/dev/null || echo "unknown")
+
+# Node counts (grep -c returns 0 on no match with exit code 1, so capture output explicitly)
+NODE_LIST=$(sinfo --noheader --Node --format="%N %T" 2>/dev/null | sort -u -k1,1)
+NODES_UP=$(echo "$NODE_LIST" | grep -cv 'down\|drain\|error' 2>/dev/null) || NODES_UP=0
+NODES_DOWN=$(echo "$NODE_LIST" | grep -c 'down\|drain\|error' 2>/dev/null) || NODES_DOWN=0
+
+# GPU counts
+TOTAL_GPUS=0
+ALLOC_GPUS=0
+while IFS='|' read -r gres gres_used; do
+    gres=$(echo "$gres" | xargs)
+    gres_used=$(echo "$gres_used" | xargs)
+    tg=0; ag=0
+    if [[ "$gres" =~ gpu:([^:,]+:)?([0-9]+) ]]; then tg="${BASH_REMATCH[2]}"
+    elif [[ "$gres" =~ gpu:([0-9]+) ]]; then tg="${BASH_REMATCH[1]}"; fi
+    if [[ "$gres_used" =~ gpu:[^:]*:([0-9]+) ]]; then ag="${BASH_REMATCH[1]}"
+    elif [[ "$gres_used" =~ gpu:([0-9]+) ]]; then ag="${BASH_REMATCH[1]}"; fi
+    TOTAL_GPUS=$((TOTAL_GPUS + tg))
+    ALLOC_GPUS=$((ALLOC_GPUS + ag))
+done < <(sinfo --Node --noheader --Format="Gres:|,GresUsed:|" 2>/dev/null | awk -F'|' '!seen[NR]++')
+FREE_GPUS=$((TOTAL_GPUS - ALLOC_GPUS))
+
+# Job counts
+RUNNING=$(squeue --noheader --states=RUNNING 2>/dev/null | wc -l)
+PENDING=$(squeue --noheader --states=PENDING 2>/dev/null | wc -l)
+
+# Current user's jobs
+MY_RUNNING=$(squeue --noheader --states=RUNNING --user="$USER" 2>/dev/null | wc -l)
+MY_PENDING=$(squeue --noheader --states=PENDING --user="$USER" 2>/dev/null | wc -l)
+
+# --- Display ---
+W=49
+
+echo ""
+printf '%*s\n' "$W" '' | tr ' ' '='
+printf "  Slurm Cluster: %s @ %s\n" "$CLUSTER_NAME" "$HOSTNAME_SHORT"
+printf '%*s\n' "$W" '' | tr ' ' '='
+printf "  Nodes: %d up, %d down  |  GPUs: %d/%d idle\n" \
+    "$NODES_UP" "$NODES_DOWN" "$FREE_GPUS" "$TOTAL_GPUS"
+printf "  Jobs: %d running, %d pending\n" "$RUNNING" "$PENDING"
+printf "  Your jobs: %d running, %d pending\n" "$MY_RUNNING" "$MY_PENDING"
+printf '%*s\n' "$W" '' | tr ' ' '-'
+printf "  Submit: sbatch script.sh    Status: myjobs\n"
+printf "  GPUs:   gpu-free            Overview: cluster-status\n"
+printf '%*s\n' "$W" '' | tr ' ' '='
+echo ""

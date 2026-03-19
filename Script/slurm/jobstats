@@ -1,0 +1,233 @@
+#!/bin/bash
+# jobstats - Show detailed statistics for a completed Slurm job
+# Queries sacct for comprehensive job information including resource usage.
+# Usage: jobstats JOBID [-h]
+
+set -euo pipefail
+
+# --- Color support ---
+if [[ -t 1 ]]; then
+    GREEN=$'\033[0;32m'
+    YELLOW=$'\033[0;33m'
+    RED=$'\033[0;31m'
+    CYAN=$'\033[0;36m'
+    BOLD=$'\033[1m'
+    DIM=$'\033[2m'
+    RESET=$'\033[0m'
+else
+    GREEN="" YELLOW="" RED="" CYAN="" BOLD="" DIM="" RESET=""
+fi
+
+usage() {
+    cat <<EOF
+Usage: jobstats JOBID [-h]
+
+Show detailed statistics for a Slurm job (running or completed).
+
+Displays timing, resource requests, actual usage, and efficiency metrics.
+
+Options:
+  JOBID   The Slurm job ID to query
+  -h      Show this help message
+
+Examples:
+  jobstats 12345
+  jobstats 12345    # Detailed view of job 12345
+EOF
+    exit 0
+}
+
+# Parse args
+JOBID=""
+for arg in "$@"; do
+    case "$arg" in
+        -h|--help) usage ;;
+        -*) echo "Unknown option: $arg (try jobstats -h)" >&2; exit 1 ;;
+        *)
+            if [[ -z "$JOBID" ]]; then
+                JOBID="$arg"
+            else
+                echo "Error: Only one job ID expected" >&2; exit 1
+            fi
+            ;;
+    esac
+done
+
+if [[ -z "$JOBID" ]]; then
+    echo "Error: Job ID required. Usage: jobstats JOBID" >&2
+    exit 1
+fi
+
+if ! [[ "$JOBID" =~ ^[0-9]+$ ]]; then
+    echo "Error: Job ID must be a number" >&2
+    exit 1
+fi
+
+# Check Slurm availability
+if ! command -v sacct &>/dev/null; then
+    echo "Error: Slurm commands not found. Is Slurm installed?" >&2
+    exit 1
+fi
+
+# Query sacct for the main job allocation (not sub-steps)
+SACCT_FIELDS="JobID,JobName%30,User,Account,Partition,State%20,ExitCode"
+SACCT_FIELDS+=",Submit,Eligible,Start,End,Elapsed,Timelimit"
+SACCT_FIELDS+=",ReqCPUS,AllocCPUS,NCPUS,ReqMem,MaxRSS,MaxVMSize"
+SACCT_FIELDS+=",AllocTRES%60,ReqTRES%60"
+SACCT_FIELDS+=",NodeList,NNodes,NTasks"
+
+# Get the main job line
+MAIN_RAW=$(sacct --jobs="$JOBID" --format="$SACCT_FIELDS" \
+    --noheader --parsable2 --allocations 2>/dev/null) || true
+
+if [[ -z "$MAIN_RAW" ]]; then
+    echo "Error: No data found for job $JOBID. The job may not exist or accounting may be unavailable." >&2
+    exit 1
+fi
+
+# Parse first line (main allocation)
+IFS='|' read -r jobid jobname user account partition state exitcode \
+    submit eligible start end elapsed timelimit \
+    reqcpus alloccpus ncpus reqmem maxrss maxvmsize \
+    alloctres reqtres \
+    nodelist nnodes ntasks <<< "$MAIN_RAW"
+
+# Also get the .batch step for MaxRSS (it's often only on sub-steps)
+BATCH_RAW=$(sacct --jobs="$JOBID" --format="MaxRSS,MaxVMSize" \
+    --noheader --parsable2 2>/dev/null | tail -n +2) || true
+
+# Extract max RSS from batch/step lines
+batch_maxrss=""
+batch_maxvm=""
+while IFS='|' read -r bmaxrss bmaxvm; do
+    [[ -z "$bmaxrss" ]] && continue
+    if [[ -z "$batch_maxrss" ]]; then
+        batch_maxrss="$bmaxrss"
+        batch_maxvm="$bmaxvm"
+    fi
+done <<< "$BATCH_RAW"
+[[ -n "$batch_maxrss" ]] && maxrss="$batch_maxrss"
+[[ -n "$batch_maxvm" ]] && maxvmsize="$batch_maxvm"
+
+# Color the state
+state_clean="${state%%+( )*}"
+case "$state_clean" in
+    RUNNING|COMPLETED|COMPLETING)
+        state_colored="${GREEN}${state_clean}${RESET}" ;;
+    PENDING|REQUEUED)
+        state_colored="${YELLOW}${state_clean}${RESET}" ;;
+    FAILED|TIMEOUT|CANCELLED*|NODE_FAIL|OUT_OF_MEMORY|DEADLINE)
+        state_colored="${RED}${state_clean}${RESET}" ;;
+    *)
+        state_colored="$state_clean" ;;
+esac
+
+# Parse TRES for GPU info
+alloc_gpus=0
+req_gpus=0
+if [[ "$alloctres" =~ gres/gpu=([0-9]+) ]]; then
+    alloc_gpus="${BASH_REMATCH[1]}"
+fi
+if [[ "$reqtres" =~ gres/gpu=([0-9]+) ]]; then
+    req_gpus="${BASH_REMATCH[1]}"
+fi
+
+billing=""
+if [[ "$alloctres" =~ billing=([0-9]+) ]]; then
+    billing="${BASH_REMATCH[1]}"
+fi
+
+# Compute wait time
+compute_wait_time() {
+    local submit_ts start_ts
+    submit_ts=$(date -d "$1" +%s 2>/dev/null) || return
+    start_ts=$(date -d "$2" +%s 2>/dev/null) || return
+    local diff=$((start_ts - submit_ts))
+    if [[ $diff -lt 0 ]]; then
+        echo "N/A"
+        return
+    fi
+    local hours=$((diff / 3600))
+    local mins=$(( (diff % 3600) / 60))
+    local secs=$((diff % 60))
+    printf "%02d:%02d:%02d" "$hours" "$mins" "$secs"
+}
+
+wait_time="N/A"
+if [[ "$submit" != "Unknown" && "$start" != "Unknown" && -n "$submit" && -n "$start" ]]; then
+    wait_time=$(compute_wait_time "$submit" "$start")
+fi
+
+# Output
+label_w=22
+
+print_section() {
+    printf "\n%s--- %s ---%s\n" "$BOLD" "$1" "$RESET"
+}
+
+print_field() {
+    printf "  %-${label_w}s %s\n" "$1:" "$2"
+}
+
+printf "\n%s" "$BOLD"
+printf "%.0s=" {1..55}
+printf "\n  Job Details: %s\n" "$JOBID"
+printf "%.0s=" {1..55}
+printf "%s\n" "$RESET"
+
+print_section "Identification"
+print_field "Job ID" "$jobid"
+print_field "Job Name" "$jobname"
+print_field "User" "$user"
+print_field "Account" "$account"
+print_field "Partition" "$partition"
+print_field "State" "$state_colored"
+print_field "Exit Code" "$exitcode"
+
+print_section "Timing"
+print_field "Submitted" "$submit"
+print_field "Eligible" "$eligible"
+print_field "Started" "$start"
+print_field "Ended" "$end"
+print_field "Wait Time" "$wait_time"
+print_field "Run Time" "$elapsed"
+print_field "Time Limit" "$timelimit"
+
+print_section "CPU Resources"
+print_field "CPUs Requested" "$reqcpus"
+print_field "CPUs Allocated" "$alloccpus"
+print_field "Nodes" "$nnodes"
+print_field "Tasks" "${ntasks:-N/A}"
+
+print_section "Memory"
+print_field "Memory Requested" "$reqmem"
+print_field "Max RSS (used)" "${maxrss:-N/A}"
+print_field "Max VMSize" "${maxvmsize:-N/A}"
+
+print_section "GPU Resources"
+if [[ $alloc_gpus -gt 0 || $req_gpus -gt 0 ]]; then
+    print_field "GPUs Requested" "$req_gpus"
+    print_field "GPUs Allocated" "$alloc_gpus"
+else
+    print_field "GPUs" "${DIM}none${RESET}"
+fi
+if [[ -n "$billing" ]]; then
+    print_field "TRES Billing" "$billing"
+fi
+
+print_section "Placement"
+print_field "Node List" "$nodelist"
+
+# Show TRES details
+if [[ -n "$alloctres" ]]; then
+    print_section "Allocated TRES"
+    # Split TRES string by comma and display
+    IFS=',' read -ra tres_parts <<< "$alloctres"
+    for part in "${tres_parts[@]}"; do
+        key="${part%%=*}"
+        val="${part#*=}"
+        printf "  %-${label_w}s %s\n" "$key" "$val"
+    done
+fi
+
+printf "\n"

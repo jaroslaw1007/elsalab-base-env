@@ -1,0 +1,146 @@
+#!/bin/bash
+# =============================================================================
+# Preemptable Training Template
+# =============================================================================
+# Copy this template and adapt the USER CONFIGURATION section for your job.
+#
+# Features:
+#   1. Preemption recovery: --requeue + SIGTERM trap + checkpoint resume
+#   2. Time-limit cycling: --signal + SIGUSR1 trap + self-resubmission
+#   3. Works with both AMD (zeldajr) and NVIDIA (frieren) GPUs
+#
+# How it works:
+#   - Slurm sends SIGTERM on preemption → trap saves checkpoint → job requeued
+#   - Slurm sends SIGUSR1 2 min before time limit → trap saves + resubmits
+#   - On restart, training resumes from the latest checkpoint
+#
+# Usage:
+#   1. Copy this file: cp preemptable-train.sbatch.template my-train.sbatch
+#   2. Edit the USER CONFIGURATION section
+#   3. Submit: sbatch my-train.sbatch
+# =============================================================================
+
+# --- SBATCH directives (edit as needed) ---
+#SBATCH --job-name=MY_JOB_NAME
+#SBATCH --partition=batch
+#SBATCH --gres=gpu:1
+#SBATCH --cpus-per-task=4
+#SBATCH --mem=32G
+#SBATCH --time=12:00:00
+#SBATCH --output=/home/%u/logs/%x_%j.out
+#SBATCH --signal=B:USR1@120
+#SBATCH --requeue
+# Uncomment ONE of these to target a specific GPU type:
+# #SBATCH --constraint=nvidia
+# #SBATCH --constraint=amd
+
+# =============================================================================
+# USER CONFIGURATION — Edit this section
+# =============================================================================
+
+# Path to your Python virtual environment
+VENV="$HOME/envs/MY_ENV/bin/activate"
+
+# Your training command (will be run in background)
+# Use --resume or --resume_from_checkpoint=latest so restarts pick up from checkpoint
+TRAIN_CMD=(
+    python train.py \
+        --checkpoint-dir "$HOME/checkpoints/${SLURM_JOB_NAME}" \
+        --resume
+)
+
+# =============================================================================
+# DO NOT EDIT BELOW THIS LINE (unless you know what you're doing)
+# =============================================================================
+
+# --- GPU environment setup ---
+# Detect GPU type from node features and set environment accordingly
+NODE_FEATURES=$(scontrol show node "$SLURMD_NODENAME" 2>/dev/null | grep -oP 'AvailableFeatures=\K\S+')
+
+if echo "$NODE_FEATURES" | grep -q nvidia; then
+    # NVIDIA GPU (frieren): CUDA_VISIBLE_DEVICES set by Slurm automatically
+    export TORCHINDUCTOR_COMBO_KERNELS=0  # Blackwell workaround
+    GPU_TYPE="NVIDIA"
+elif echo "$NODE_FEATURES" | grep -q amd; then
+    # AMD GPU (zeldajr): Fix HIP_VISIBLE_DEVICES for cgroup remapping
+    unset ROCR_VISIBLE_DEVICES
+    NUM_GPUS=$(echo "$SLURM_JOB_GPUS" | awk -F, '{print NF}')
+    export HIP_VISIBLE_DEVICES=$(seq -s, 0 $((NUM_GPUS - 1)))
+    GPU_TYPE="AMD"
+else
+    GPU_TYPE="unknown"
+fi
+
+# --- Job info banner ---
+echo "============================================"
+echo "Preemptable Training Job"
+echo "============================================"
+echo "Job ID:         $SLURM_JOB_ID"
+echo "Job name:       $SLURM_JOB_NAME"
+echo "Node:           $SLURM_NODELIST"
+echo "GPU type:       $GPU_TYPE"
+echo "GPUs:           ${CUDA_VISIBLE_DEVICES:-${HIP_VISIBLE_DEVICES:-N/A}}"
+echo "Restart count:  ${SLURM_RESTART_COUNT:-0}"
+echo "QOS:            $SLURM_JOB_QOS"
+echo "Start time:     $(date)"
+echo ""
+
+# --- Activate virtual environment ---
+if [[ -f "$VENV" ]]; then
+    source "$VENV"
+else
+    echo "WARNING: Venv not found at $VENV — using system Python"
+fi
+
+# --- Signal handlers ---
+
+# SIGTERM: Preemption or cancellation
+#   Forward signal to training process, let it exit, Slurm requeues the job
+handle_preemption() {
+    echo ""
+    echo "$(date): SIGTERM received — preemption or cancellation"
+    echo "$(date): Forwarding SIGTERM to training process (PID=$TRAIN_PID)..."
+    kill -TERM "$TRAIN_PID" 2>/dev/null
+    wait "$TRAIN_PID" 2>/dev/null
+    echo "$(date): Training process exited. Slurm will requeue this job."
+    exit 0
+}
+
+# SIGUSR1: Time limit approaching (120 seconds before wall time)
+#   Forward signal to training, then resubmit this script
+handle_timelimit() {
+    echo ""
+    echo "$(date): SIGUSR1 received — time limit approaching"
+    echo "$(date): Forwarding SIGTERM to training process (PID=$TRAIN_PID)..."
+    kill -TERM "$TRAIN_PID" 2>/dev/null
+    wait "$TRAIN_PID" 2>/dev/null
+    echo "$(date): Resubmitting job..."
+    sbatch "$0"
+    echo "$(date): Resubmitted. Exiting current job."
+    exit 0
+}
+
+trap handle_preemption TERM
+trap handle_timelimit USR1
+
+# --- Launch training in background (so traps can fire) ---
+"${TRAIN_CMD[@]}" &
+TRAIN_PID=$!
+echo "Training PID: $TRAIN_PID"
+echo ""
+
+# Wait for training process (trap interrupts wait on signal)
+wait "$TRAIN_PID"
+EXIT_CODE=$?
+
+echo ""
+echo "============================================"
+echo "End time:    $(date)"
+echo "Exit code:   $EXIT_CODE"
+if [[ $EXIT_CODE -eq 0 ]]; then
+    echo "Status:      Training completed successfully"
+else
+    echo "Status:      Training exited with error"
+fi
+echo "============================================"
+exit $EXIT_CODE
