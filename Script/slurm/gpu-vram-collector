@@ -1,0 +1,79 @@
+#!/bin/bash
+# gpu-vram-collector - Periodically collect per-GPU VRAM from all compute nodes
+# Writes to /var/cache/slurm/gpu-vram/<node>.csv
+# Run via cron every 30 minutes on the login node.
+#
+# Output format per node (CSV):
+#   gpu_index, gpu_name, total_mib, used_mib, free_mib
+#
+# Usage: gpu-vram-collector (no arguments, runs as cron)
+
+set -euo pipefail
+
+CACHE_DIR="/var/cache/slurm/gpu-vram"
+mkdir -p "$CACHE_DIR"
+
+# Get node list and features from Slurm
+declare -A NODE_GPU_TYPE
+while IFS='|' read -r nodename features state; do
+    nodename=$(echo "$nodename" | xargs)
+    features=$(echo "$features" | xargs)
+    state=$(echo "$state" | xargs)
+
+    # Skip down/drain nodes
+    state_base="${state%%\**}"
+    case "$state_base" in
+        down*|drain*|error*) continue ;;
+    esac
+
+    if [[ "$features" == *nvidia* || "$features" == *cuda* ]]; then
+        NODE_GPU_TYPE[$nodename]="nvidia"
+    elif [[ "$features" == *amd* || "$features" == *rocm* ]]; then
+        NODE_GPU_TYPE[$nodename]="amd"
+    fi
+done < <(sinfo --Node --noheader --Format="NodeHost:|,Features:|,StateLong:|" 2>/dev/null \
+    | awk -F'|' '!seen[$1]++')
+
+MY_HOSTNAME=$(hostname -s)
+
+# Query all nodes in parallel
+for node in "${!NODE_GPU_TYPE[@]}"; do
+    gpu_type="${NODE_GPU_TYPE[$node]}"
+    tmpfile="$CACHE_DIR/${node}.tmp"
+    outfile="$CACHE_DIR/${node}.csv"
+
+    (
+        if [[ "$node" == "$MY_HOSTNAME" ]]; then
+            SSH_PREFIX=""
+        else
+            SSH_PREFIX="ssh -o ConnectTimeout=5 -o BatchMode=yes $node"
+        fi
+
+        if [[ "$gpu_type" == "nvidia" ]]; then
+            $SSH_PREFIX nvidia-smi --query-gpu=index,name,memory.total,memory.used,memory.free \
+                --format=csv,noheader,nounits 2>/dev/null > "$tmpfile"
+        elif [[ "$gpu_type" == "amd" ]]; then
+            $SSH_PREFIX rocm-smi --showmeminfo vram --csv 2>/dev/null | tail -n +2 | \
+                awk -F',' '{
+                    idx = $1; sub(/card/, "", idx);
+                    total_mb = $2 / 1048576;
+                    used_mb = $3 / 1048576;
+                    free_mb = total_mb - used_mb;
+                    if (total_mb > 0)
+                        printf "%s, AMD GPU, %.0f, %.0f, %.0f\n", idx, total_mb, used_mb, free_mb
+                }' > "$tmpfile"
+        fi
+
+        # Atomic rename only if we got data
+        if [[ -s "$tmpfile" ]]; then
+            mv "$tmpfile" "$outfile"
+        else
+            rm -f "$tmpfile"
+        fi
+    ) &
+done
+
+wait
+
+# Write a timestamp so consumers know how fresh the data is
+date +%s > "$CACHE_DIR/.last_updated"

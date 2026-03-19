@@ -1,0 +1,185 @@
+#!/bin/bash
+# myjobs - Show current user's active and recent completed Slurm jobs
+# Displays a color-coded table of running, pending, and recently completed jobs.
+# Usage: myjobs [-d DAYS] [-a] [-h]
+
+set -euo pipefail
+
+# --- Defaults ---
+DAYS=1
+ALL_USERS=false
+USER_FILTER="$USER"
+
+# --- Color support ---
+if [[ -t 1 ]]; then
+    GREEN=$'\033[0;32m'
+    YELLOW=$'\033[0;33m'
+    RED=$'\033[0;31m'
+    BOLD=$'\033[1m'
+    RESET=$'\033[0m'
+else
+    GREEN="" YELLOW="" RED="" BOLD="" RESET=""
+fi
+
+usage() {
+    cat <<EOF
+Usage: myjobs [-d DAYS] [-a] [-h]
+
+Show active and recently completed Slurm jobs.
+
+Options:
+  -d DAYS   Show completed jobs from the last DAYS days (default: 1)
+  -a        Show jobs for all users (default: current user only)
+  -h        Show this help message
+
+Examples:
+  myjobs              # Your jobs, last 24h
+  myjobs -d 7         # Your jobs, last 7 days
+  myjobs -a           # All users' jobs, last 24h
+  myjobs -a -d 3      # All users' jobs, last 3 days
+EOF
+    exit 0
+}
+
+while getopts ":d:ah" opt; do
+    case $opt in
+        d) DAYS="$OPTARG" ;;
+        a) ALL_USERS=true ;;
+        h) usage ;;
+        \?) echo "Unknown option: -$OPTARG (try myjobs -h)" >&2; exit 1 ;;
+        :)  echo "Option -$OPTARG requires an argument" >&2; exit 1 ;;
+    esac
+done
+
+# Validate DAYS is a positive integer
+if ! [[ "$DAYS" =~ ^[0-9]+$ ]] || [[ "$DAYS" -eq 0 ]]; then
+    echo "Error: DAYS must be a positive integer" >&2
+    exit 1
+fi
+
+# Check Slurm availability
+if ! command -v squeue &>/dev/null; then
+    echo "Error: Slurm commands not found. Is Slurm installed?" >&2
+    exit 1
+fi
+
+colorize_state() {
+    local state="$1"
+    case "$state" in
+        RUNNING|COMPLETED|COMPLETING)
+            printf "%s%s%s" "$GREEN" "$state" "$RESET" ;;
+        PENDING|REQUEUED)
+            printf "%s%s%s" "$YELLOW" "$state" "$RESET" ;;
+        FAILED|TIMEOUT|CANCELLED*|NODE_FAIL|OUT_OF_MEMORY|DEADLINE)
+            printf "%s%s%s" "$RED" "$state" "$RESET" ;;
+        *)
+            printf "%s" "$state" ;;
+    esac
+}
+
+# Build user filter
+if $ALL_USERS; then
+    SQUEUE_USER_FLAG=""
+    SACCT_USER_FLAG=""
+    HEADER_USER="all users"
+else
+    SQUEUE_USER_FLAG="--user=$USER_FILTER"
+    SACCT_USER_FLAG="--user=$USER_FILTER"
+    HEADER_USER="$USER_FILTER"
+fi
+
+START_DATE=$(date -d "$DAYS days ago" +%Y-%m-%dT%H:%M:%S 2>/dev/null) || \
+    START_DATE=$(date -d "-${DAYS} days" +%Y-%m-%dT%H:%M:%S 2>/dev/null) || {
+        echo "Error: Could not compute start date" >&2
+        exit 1
+    }
+
+# Header
+printf "\n%s=== Jobs for %s (last %s day%s) ===%s\n\n" \
+    "$BOLD" "$HEADER_USER" "$DAYS" "$( [[ $DAYS -ne 1 ]] && echo s )" "$RESET"
+
+# --- Active Jobs (squeue) ---
+ACTIVE_HEADER="${BOLD}Active Jobs${RESET}"
+ACTIVE_RAW=$(squeue $SQUEUE_USER_FLAG \
+    --format="%i|%j|%T|%P|%b|%C|%m|%M|%N" \
+    --noheader 2>/dev/null) || true
+
+if [[ -n "$ACTIVE_RAW" ]]; then
+    printf "%s\n" "$ACTIVE_HEADER"
+    printf "%-12s %-20s %-12s %-12s %-6s %-6s %-10s %-12s %s\n" \
+        "JobID" "Name" "State" "Partition" "GPUs" "CPUs" "Memory" "Elapsed" "NodeList"
+    printf "%s\n" "$(printf '%.0s-' {1..110})"
+
+    while IFS='|' read -r jobid name state partition gres cpus mem elapsed nodelist; do
+        # Clean whitespace
+        jobid=$(echo "$jobid" | xargs)
+        name=$(echo "$name" | xargs)
+        state=$(echo "$state" | xargs)
+        partition=$(echo "$partition" | xargs)
+        gres=$(echo "$gres" | xargs)
+        cpus=$(echo "$cpus" | xargs)
+        mem=$(echo "$mem" | xargs)
+        elapsed=$(echo "$elapsed" | xargs)
+        nodelist=$(echo "$nodelist" | xargs)
+
+        # Extract GPU count from gres (e.g., "gpu:2" -> "2", "" -> "0")
+        gpus="0"
+        if [[ "$gres" =~ gpu:?([0-9]+) ]]; then
+            gpus="${BASH_REMATCH[1]}"
+        elif [[ "$gres" =~ gpu ]]; then
+            gpus="1"
+        fi
+
+        colored_state=$(colorize_state "$state")
+        # Calculate visible state length for padding
+        state_len=${#state}
+        pad=$((12 - state_len))
+
+        printf "%-12s %-20.20s %s%*s %-12s %-6s %-6s %-10s %-12s %s\n" \
+            "$jobid" "$name" "$colored_state" "$pad" "" "$partition" "$gpus" "$cpus" "$mem" "$elapsed" "$nodelist"
+    done <<< "$ACTIVE_RAW"
+else
+    printf "%s\n" "$ACTIVE_HEADER"
+    printf "  (no active jobs)\n"
+fi
+
+# --- Recent Completed Jobs (sacct) ---
+printf "\n%s\n" "${BOLD}Recent Completed Jobs${RESET}"
+
+SACCT_RAW=$(sacct $SACCT_USER_FLAG \
+    --starttime="$START_DATE" \
+    --format="JobID,JobName%20,State%15,Partition,AllocTRES%40,Elapsed,NodeList" \
+    --noheader --allocations --parsable2 2>/dev/null) || true
+
+if [[ -n "$SACCT_RAW" ]]; then
+    printf "%-12s %-20s %-12s %-12s %-6s %-6s %-10s %-12s %s\n" \
+        "JobID" "Name" "State" "Partition" "GPUs" "CPUs" "Memory" "Elapsed" "NodeList"
+    printf "%s\n" "$(printf '%.0s-' {1..110})"
+
+    while IFS='|' read -r jobid name state partition tres elapsed nodelist; do
+        [[ -z "$jobid" ]] && continue
+        # Skip sub-steps (e.g., "12345.batch", "12345.0")
+        [[ "$jobid" == *.* ]] && continue
+
+        # Parse TRES for cpu, mem, gpu
+        cpus="0"; mem="-"; gpus="0"
+        if [[ "$tres" =~ cpu=([0-9]+) ]]; then cpus="${BASH_REMATCH[1]}"; fi
+        if [[ "$tres" =~ mem=([0-9]+[KMGT]?) ]]; then mem="${BASH_REMATCH[1]}"; fi
+        if [[ "$tres" =~ gres/gpu=([0-9]+) ]]; then gpus="${BASH_REMATCH[1]}"; fi
+
+        # Clean state (remove trailing reason like "CANCELLED by 1000")
+        state_clean="${state%%+( )*}"
+        state_clean="${state_clean%% by *}"
+
+        colored_state=$(colorize_state "$state_clean")
+        state_len=${#state_clean}
+        pad=$((12 - state_len))
+
+        printf "%-12s %-20.20s %s%*s %-12s %-6s %-6s %-10s %-12s %s\n" \
+            "$jobid" "$name" "$colored_state" "$pad" "" "$partition" "$gpus" "$cpus" "$mem" "$elapsed" "$nodelist"
+    done <<< "$SACCT_RAW"
+else
+    printf "  (no completed jobs in the last %s day%s)\n" "$DAYS" "$( [[ $DAYS -ne 1 ]] && echo s )"
+fi
+
+printf "\n"

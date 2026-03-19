@@ -1,0 +1,136 @@
+#!/bin/bash
+# whogpu - Show who is using which GPUs on the Slurm cluster
+# Displays running GPU jobs grouped by node.
+# Usage: whogpu [-n NODE] [-h]
+
+set -euo pipefail
+
+# --- Defaults ---
+FILTER_NODE=""
+
+# --- Color support ---
+if [[ -t 1 ]]; then
+    GREEN=$'\033[0;32m'
+    YELLOW=$'\033[0;33m'
+    CYAN=$'\033[0;36m'
+    BOLD=$'\033[1m'
+    DIM=$'\033[2m'
+    RESET=$'\033[0m'
+else
+    GREEN="" YELLOW="" CYAN="" BOLD="" DIM="" RESET=""
+fi
+
+usage() {
+    cat <<EOF
+Usage: whogpu [-n NODE] [-h]
+
+Show who is using GPUs on the Slurm cluster, grouped by node.
+
+Options:
+  -n NODE   Filter by specific node name
+  -h        Show this help message
+
+Examples:
+  whogpu              # All GPU jobs on all nodes
+  whogpu -n zeldajr   # GPU jobs on node zeldajr only
+EOF
+    exit 0
+}
+
+while getopts ":n:h" opt; do
+    case $opt in
+        n) FILTER_NODE="$OPTARG" ;;
+        h) usage ;;
+        \?) echo "Unknown option: -$OPTARG (try whogpu -h)" >&2; exit 1 ;;
+        :)  echo "Option -$OPTARG requires an argument" >&2; exit 1 ;;
+    esac
+done
+
+# Check Slurm availability
+if ! command -v squeue &>/dev/null; then
+    echo "Error: Slurm commands not found. Is Slurm installed?" >&2
+    exit 1
+fi
+
+if ! squeue --version &>/dev/null; then
+    echo "Error: Cannot contact Slurm controller. Is slurmctld running?" >&2
+    exit 1
+fi
+
+printf "\n%s=== GPU Usage by User ===%s\n" "$BOLD" "$RESET"
+
+# Collect running GPU jobs
+# Format: user|jobid|nodelist|gres|elapsed|jobname
+declare -A NODE_JOBS
+JOB_COUNT=0
+
+while IFS='|' read -r user jobid nodelist gres elapsed jobname; do
+    [[ -z "$user" ]] && continue
+    user=$(echo "$user" | xargs)
+    jobid=$(echo "$jobid" | xargs)
+    nodelist=$(echo "$nodelist" | xargs)
+    gres=$(echo "$gres" | xargs)
+    elapsed=$(echo "$elapsed" | xargs)
+    jobname=$(echo "$jobname" | xargs)
+
+    [[ -z "$nodelist" || "$nodelist" == "(null)" ]] && continue
+
+    # Extract GPU count
+    gpu_count=0
+    if [[ "$gres" =~ gpu[:=]?([^:,]*:)?([0-9]+) ]]; then
+        gpu_count="${BASH_REMATCH[2]}"
+    elif [[ "$gres" =~ gpu ]]; then
+        gpu_count=1
+    fi
+    [[ $gpu_count -eq 0 ]] && continue
+
+    # Expand nodelist
+    nodes_expanded=$(scontrol show hostnames "$nodelist" 2>/dev/null) || nodes_expanded="$nodelist"
+
+    for node in $nodes_expanded; do
+        # Apply node filter
+        if [[ -n "$FILTER_NODE" && "$node" != "$FILTER_NODE" ]]; then
+            continue
+        fi
+
+        entry="${user}|${jobid}|${gpu_count}|${elapsed}|${jobname}"
+        existing="${NODE_JOBS[$node]:-}"
+        if [[ -z "$existing" ]]; then
+            NODE_JOBS[$node]="$entry"
+        else
+            NODE_JOBS[$node]="$existing
+$entry"
+        fi
+        JOB_COUNT=$((JOB_COUNT + 1))
+    done
+done < <(squeue --noheader --states=RUNNING --format="%u|%i|%N|%b|%M|%j" 2>/dev/null)
+
+if [[ $JOB_COUNT -eq 0 ]]; then
+    if [[ -n "$FILTER_NODE" ]]; then
+        printf "\n  No GPU jobs running on node %s\n\n" "$FILTER_NODE"
+    else
+        printf "\n  No GPU jobs running on the cluster\n\n"
+    fi
+    exit 0
+fi
+
+# Sort and display by node
+for node in $(echo "${!NODE_JOBS[@]}" | tr ' ' '\n' | sort); do
+    printf "\n%s[%s]%s\n" "$BOLD$CYAN" "$node" "$RESET"
+    printf "  %-12s %-10s %6s %-14s %s\n" \
+        "User" "JobID" "GPUs" "Runtime" "JobName"
+    printf "  %s\n" "$(printf '%.0s-' {1..62})"
+
+    total_node_gpus=0
+    while IFS='|' read -r user jobid gpus elapsed jobname; do
+        [[ -z "$user" ]] && continue
+        total_node_gpus=$((total_node_gpus + gpus))
+        printf "  %-12s %-10s %6s %-14s %s\n" \
+            "$user" "$jobid" "$gpus" "$elapsed" "$jobname"
+    done <<< "${NODE_JOBS[$node]}"
+
+    printf "  %s\n" "$(printf '%.0s-' {1..62})"
+    printf "  %sTotal GPUs in use: %d%s\n" "$DIM" "$total_node_gpus" "$RESET"
+done
+
+printf "\n"
